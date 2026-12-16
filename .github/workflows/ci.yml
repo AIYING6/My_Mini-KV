@@ -1,0 +1,216 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Weekly soak: Sunday 18:00 UTC. Short 5s smoke stays in reliability-smoke
+    # for every push; this job is the longer trend/leak detector.
+    - cron: '0 18 * * 0'
+  workflow_dispatch:
+    inputs:
+      soak_seconds:
+        description: 'Soak duration in seconds (max 14400 = 4h)'
+        required: false
+        default: '1800'
+
+jobs:
+  build-and-test:
+    strategy:
+      matrix:
+        compiler: [g++, clang++]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libzstd-dev ninja-build
+      - name: Configure
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=${{ matrix.compiler }}
+          -DMINIKV_WARNINGS_AS_ERRORS=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libzstd-dev ninja-build
+      - name: Configure ASan and UBSan
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DMINIKV_ENABLE_ASAN=ON
+          -DMINIKV_ENABLE_UBSAN=ON
+          -DMINIKV_WARNINGS_AS_ERRORS=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  thread-sanitizer:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libzstd-dev ninja-build
+      - name: Configure TSan
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DMINIKV_ENABLE_TSAN=ON
+          -DMINIKV_WARNINGS_AS_ERRORS=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test concurrency-sensitive targets
+        run: >-
+          ctest --test-dir build --output-on-failure
+          -R "minikv_(block_cache_sharded|db_group_commit|db_background_flush|db_background_compaction|db_snapshot_compaction|db_close_drain|db_close_idempotent|db_compaction_split)_test"
+
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libzstd-dev ninja-build
+      - name: Configure Clang libFuzzer targets
+        run: >-
+          cmake -S . -B build-fuzz -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=clang++
+          -DMINIKV_BUILD_TESTS=OFF
+          -DMINIKV_BUILD_EXAMPLES=OFF
+          -DMINIKV_BUILD_FUZZERS=ON
+          -DMINIKV_WARNINGS_AS_ERRORS=ON
+      - name: Build fuzzers
+        run: >-
+          cmake --build build-fuzz --parallel --target
+          minikv_tcp_protocol_fuzz minikv_wal_fuzz minikv_sstable_fuzz
+      - name: Run bounded fuzz smoke
+        run: >-
+          build-fuzz/bin/minikv_tcp_protocol_fuzz -runs=1000 &&
+          build-fuzz/bin/minikv_wal_fuzz -runs=1000 &&
+          build-fuzz/bin/minikv_sstable_fuzz -runs=1000
+
+  rocksdb-adapter-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and RocksDB dependencies
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          libzstd-dev librocksdb-dev ninja-build
+      - name: Configure release benchmark target
+        run: >-
+          cmake -S . -B build-rocksdb-smoke -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DMINIKV_BUILD_TESTS=OFF
+          -DMINIKV_WARNINGS_AS_ERRORS=ON
+      - name: Build MiniKV workload adapter
+        run: >-
+          cmake --build build-rocksdb-smoke --parallel --target
+          minikv-workload-benchmark
+      - name: Run matched-contract adapter smoke
+        env:
+          ROCKSDB_BASELINE_STRICT: "1"
+          KV_BENCH_OPS: "2000"
+          KV_BENCH_KEYS: "2000"
+          KV_BENCH_VALUE_BYTES: "64"
+          KV_BENCH_THREADS: "2"
+          KV_BENCH_WORKLOADS: "fillseq readrandom overwrite scan"
+        run: >-
+          bash scripts/run_minikv_rocksdb_baseline.sh
+          build-rocksdb-smoke /tmp/minikv-rocksdb-smoke
+      - name: Upload adapter smoke summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: rocksdb-adapter-smoke
+          path: /tmp/minikv-rocksdb-smoke/summary.json
+
+  production-static-analysis:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libzstd-dev ninja-build clang-tidy
+      - name: Configure compile database
+        run: >-
+          cmake -S . -B build-tidy -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      - name: Build production library
+        run: cmake --build build-tidy --parallel --target minikv_core
+      - name: Run clang-tidy on all production translation units
+        run: >-
+          find src -type f -name '*.cpp' -print0
+          | xargs -0 clang-tidy -p build-tidy
+
+  reliability-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libzstd-dev ninja-build
+      - name: Configure
+        run: >-
+          cmake -S . -B build-reliability -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DMINIKV_WARNINGS_AS_ERRORS=ON
+      - name: Build reliability targets
+        run: >-
+          cmake --build build-reliability --parallel --target
+          minikv-crash-worker minikv-soak
+      - name: Deterministic crash matrix smoke
+        env:
+          CRASH_ROUNDS: "1"
+          CRASH_OUT: /tmp/minikv-crash-matrix
+        run: bash scripts/run_minikv_crash_matrix.sh build-reliability
+      - name: Mixed-workload soak smoke
+        run: build-reliability/bin/minikv-soak /tmp/minikv-soak 5 1000 2 0
+
+  weekly-soak:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libzstd-dev ninja-build
+      - name: Configure Release build
+        run: >-
+          cmake -S . -B build-soak -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DMINIKV_BUILD_TESTS=OFF
+          -DMINIKV_WARNINGS_AS_ERRORS=ON
+      - name: Build soak target
+        run: cmake --build build-soak --parallel --target minikv-soak
+      - name: Resolve soak duration
+        id: duration
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.soak_seconds }}" ]; then
+            SECS="${{ inputs.soak_seconds }}"
+          else
+            SECS=1800
+          fi
+          # Clamp: never exceed 4h (job timeout is 5h).
+          if [ "$SECS" -gt 14400 ]; then SECS=14400; fi
+          echo "seconds=$SECS" >> "$GITHUB_OUTPUT"
+      - name: Run soak
+        run: |
+          mkdir -p "${{ runner.temp }}/soak"
+          build-soak/bin/minikv-soak "${{ runner.temp }}/soak" \
+            "${{ steps.duration.outputs.seconds }}" 5000 4 0 \
+            | tee "${{ runner.temp }}/soak/minikv-soak.txt"
+      - name: Upload soak output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-soak-${{ github.run_id }}
+          path: ${{ runner.temp }}/soak/
+          retention-days: 90

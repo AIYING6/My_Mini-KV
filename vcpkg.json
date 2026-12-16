@@ -1,0 +1,8 @@
+{
+  "name": "minikv",
+  "version-string": "1.0.0",
+  "description": "Single-node C++20 LSM-tree storage engine",
+  "dependencies": [
+    "zstd"
+  ]
+}

@@ -1,0 +1,13 @@
+MINIKV_SOAK_OK
+seconds=21600
+readers=4
+keyspace=5000
+sync=0
+reads=5262905251
+writes=425813950
+failures=0
+reference_model=PASS
+elapsed_seconds=21600.2
+background_flushes=236069
+background_compactions=64147
+write_stalls=45665
